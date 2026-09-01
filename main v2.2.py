@@ -1,0 +1,1778 @@
+import yfinance as yf
+import pandas as pd
+import numpy as np
+
+from sklearn.ensemble import (
+    RandomForestRegressor,
+    GradientBoostingRegressor
+)
+
+from sklearn.linear_model import LinearRegression
+
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+from sklearn.metrics import (
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score
+)
+
+
+# ==========================================
+# VERSION 2.0
+# REGIME-SPECIFIC MODELS + PROBABILITIES
+# ==========================================
+
+PREDICTION_DAYS = 5
+
+UP_THRESHOLD = 0.01
+DOWN_THRESHOLD = -0.01
+
+START_DATE = "2015-01-01"
+END_DATE = "2026-08-09"
+
+TRAIN_END = "2025-01-01"
+
+
+# ==========================================
+# 1. ASK FOR STOCK
+# ==========================================
+
+ticker = input(
+    "Enter stock ticker (example: AAPL): "
+).upper().strip()
+
+
+if not ticker:
+    print("No ticker entered.")
+    exit()
+
+
+# ==========================================
+# 2. DOWNLOAD STOCK
+# ==========================================
+
+print()
+print(f"Downloading data for {ticker}...")
+
+stock = yf.download(
+    ticker,
+    start=START_DATE,
+    end=END_DATE,
+    auto_adjust=True
+)
+
+
+if stock.empty:
+    print(
+        f"Could not find data for {ticker}."
+    )
+    exit()
+
+
+# ==========================================
+# 3. DOWNLOAD MARKET DATA
+# ==========================================
+
+print("Downloading market data...")
+
+spy = yf.download(
+    "SPY",
+    start=START_DATE,
+    end=END_DATE,
+    auto_adjust=True
+)
+
+qqq = yf.download(
+    "QQQ",
+    start=START_DATE,
+    end=END_DATE,
+    auto_adjust=True
+)
+
+vix = yf.download(
+    "^VIX",
+    start=START_DATE,
+    end=END_DATE,
+    auto_adjust=False
+)
+
+
+if spy.empty or qqq.empty or vix.empty:
+    print(
+        "Could not download required market data."
+    )
+    exit()
+
+
+# ==========================================
+# 4. CLEAN MULTIINDEX COLUMNS
+# ==========================================
+
+def clean_columns(data):
+
+    if isinstance(
+        data.columns,
+        pd.MultiIndex
+    ):
+        data.columns = (
+            data.columns
+            .get_level_values(0)
+        )
+
+    return data
+
+
+stock = clean_columns(stock)
+spy = clean_columns(spy)
+qqq = clean_columns(qqq)
+vix = clean_columns(vix)
+
+
+# ==========================================
+# 5. RENAME MARKET COLUMNS
+# ==========================================
+
+spy = spy.rename(
+    columns={
+        "Close": "SPY_Close"
+    }
+)
+
+qqq = qqq.rename(
+    columns={
+        "Close": "QQQ_Close"
+    }
+)
+
+vix = vix.rename(
+    columns={
+        "Close": "VIX_Close"
+    }
+)
+
+
+# ==========================================
+# 6. COMBINE DATA
+# ==========================================
+
+df = stock.join(
+    spy[["SPY_Close"]],
+    how="left"
+)
+
+df = df.join(
+    qqq[["QQQ_Close"]],
+    how="left"
+)
+
+df = df.join(
+    vix[["VIX_Close"]],
+    how="left"
+)
+
+
+df[
+    [
+        "SPY_Close",
+        "QQQ_Close",
+        "VIX_Close"
+    ]
+] = df[
+    [
+        "SPY_Close",
+        "QQQ_Close",
+        "VIX_Close"
+    ]
+].ffill()
+
+
+# ==========================================
+# 7. FUTURE RETURN TARGET
+# ==========================================
+
+df["Future_Return"] = (
+
+    df["Close"].shift(-PREDICTION_DAYS)
+    / df["Close"]
+    - 1
+
+)
+
+
+# ==========================================
+# 8. STOCK RETURNS
+# ==========================================
+
+df["Daily_Return"] = (
+    df["Close"].pct_change()
+)
+
+df["Return_3D"] = (
+    df["Close"].pct_change(3)
+)
+
+df["Return_5D"] = (
+    df["Close"].pct_change(5)
+)
+
+df["Return_10D"] = (
+    df["Close"].pct_change(10)
+)
+
+df["Return_20D"] = (
+    df["Close"].pct_change(20)
+)
+
+df["Return_60D"] = (
+    df["Close"].pct_change(60)
+)
+
+
+# ==========================================
+# 9. MOVING AVERAGES
+# ==========================================
+
+df["SMA_5"] = (
+    df["Close"].rolling(5).mean()
+)
+
+df["SMA_20"] = (
+    df["Close"].rolling(20).mean()
+)
+
+df["SMA_50"] = (
+    df["Close"].rolling(50).mean()
+)
+
+df["SMA_200"] = (
+    df["Close"].rolling(200).mean()
+)
+
+
+# ==========================================
+# 10. PRICE VS MOVING AVERAGES
+# ==========================================
+
+df["Close_vs_SMA5"] = (
+    df["Close"]
+    / df["SMA_5"]
+    - 1
+)
+
+df["Close_vs_SMA20"] = (
+    df["Close"]
+    / df["SMA_20"]
+    - 1
+)
+
+df["Close_vs_SMA50"] = (
+    df["Close"]
+    / df["SMA_50"]
+    - 1
+)
+
+df["Close_vs_SMA200"] = (
+    df["Close"]
+    / df["SMA_200"]
+    - 1
+)
+
+
+# ==========================================
+# 11. VOLATILITY
+# ==========================================
+
+df["Volatility_5D"] = (
+    df["Daily_Return"]
+    .rolling(5)
+    .std()
+)
+
+df["Volatility_20D"] = (
+    df["Daily_Return"]
+    .rolling(20)
+    .std()
+)
+
+
+df["High_Low_Range"] = (
+    (df["High"] - df["Low"])
+    / df["Close"]
+)
+
+df["Open_Close_Change"] = (
+    (df["Close"] - df["Open"])
+    / df["Open"]
+)
+
+
+# ==========================================
+# 12. VOLUME
+# ==========================================
+
+df["Volume_Avg_5"] = (
+    df["Volume"].rolling(5).mean()
+)
+
+df["Volume_Avg_20"] = (
+    df["Volume"].rolling(20).mean()
+)
+
+df["Volume_Ratio_5"] = (
+    df["Volume"]
+    / df["Volume_Avg_5"]
+)
+
+df["Volume_Ratio_20"] = (
+    df["Volume"]
+    / df["Volume_Avg_20"]
+)
+
+
+# ==========================================
+# 13. RSI
+# ==========================================
+
+delta = df["Close"].diff()
+
+gain = delta.clip(lower=0)
+
+loss = -delta.clip(upper=0)
+
+average_gain = (
+    gain.rolling(14).mean()
+)
+
+average_loss = (
+    loss.rolling(14).mean()
+)
+
+rs = (
+    average_gain
+    / average_loss
+)
+
+df["RSI_14"] = (
+    100
+    - (100 / (1 + rs))
+)
+
+
+# ==========================================
+# 14. MACD
+# ==========================================
+
+ema_12 = (
+    df["Close"]
+    .ewm(
+        span=12,
+        adjust=False
+    )
+    .mean()
+)
+
+ema_26 = (
+    df["Close"]
+    .ewm(
+        span=26,
+        adjust=False
+    )
+    .mean()
+)
+
+df["MACD"] = (
+    ema_12 - ema_26
+)
+
+df["MACD_Signal"] = (
+    df["MACD"]
+    .ewm(
+        span=9,
+        adjust=False
+    )
+    .mean()
+)
+
+df["MACD_Histogram"] = (
+    df["MACD"]
+    - df["MACD_Signal"]
+)
+
+
+# ==========================================
+# 15. ATR
+# ==========================================
+
+previous_close = (
+    df["Close"].shift(1)
+)
+
+tr1 = (
+    df["High"]
+    - df["Low"]
+)
+
+tr2 = (
+    abs(
+        df["High"]
+        - previous_close
+    )
+)
+
+tr3 = (
+    abs(
+        df["Low"]
+        - previous_close
+    )
+)
+
+true_range = pd.concat(
+    [
+        tr1,
+        tr2,
+        tr3
+    ],
+    axis=1
+).max(axis=1)
+
+df["ATR_14"] = (
+    true_range
+    .rolling(14)
+    .mean()
+)
+
+df["ATR_Percent"] = (
+    df["ATR_14"]
+    / df["Close"]
+)
+
+
+# ==========================================
+# 16. BOLLINGER BANDS
+# ==========================================
+
+bollinger_middle = (
+    df["Close"]
+    .rolling(20)
+    .mean()
+)
+
+bollinger_std = (
+    df["Close"]
+    .rolling(20)
+    .std()
+)
+
+df["Bollinger_Upper"] = (
+    bollinger_middle
+    + 2 * bollinger_std
+)
+
+df["Bollinger_Lower"] = (
+    bollinger_middle
+    - 2 * bollinger_std
+)
+
+df["Bollinger_Position"] = (
+
+    (
+        df["Close"]
+        - df["Bollinger_Lower"]
+    )
+    /
+    (
+        df["Bollinger_Upper"]
+        - df["Bollinger_Lower"]
+    )
+
+)
+
+
+# ==========================================
+# 17. SPY FEATURES
+# ==========================================
+
+df["SPY_Return_5D"] = (
+    df["SPY_Close"].pct_change(5)
+)
+
+df["SPY_Return_20D"] = (
+    df["SPY_Close"].pct_change(20)
+)
+
+df["SPY_Return_60D"] = (
+    df["SPY_Close"].pct_change(60)
+)
+
+df["SPY_SMA50"] = (
+    df["SPY_Close"]
+    .rolling(50)
+    .mean()
+)
+
+df["SPY_SMA200"] = (
+    df["SPY_Close"]
+    .rolling(200)
+    .mean()
+)
+
+df["SPY_vs_SMA50"] = (
+    df["SPY_Close"]
+    / df["SPY_SMA50"]
+    - 1
+)
+
+df["SPY_vs_SMA200"] = (
+    df["SPY_Close"]
+    / df["SPY_SMA200"]
+    - 1
+)
+
+
+# ==========================================
+# 18. QQQ FEATURES
+# ==========================================
+
+df["QQQ_Return_5D"] = (
+    df["QQQ_Close"].pct_change(5)
+)
+
+df["QQQ_Return_20D"] = (
+    df["QQQ_Close"].pct_change(20)
+)
+
+df["QQQ_Return_60D"] = (
+    df["QQQ_Close"].pct_change(60)
+)
+
+df["QQQ_SMA50"] = (
+    df["QQQ_Close"]
+    .rolling(50)
+    .mean()
+)
+
+df["QQQ_SMA200"] = (
+    df["QQQ_Close"]
+    .rolling(200)
+    .mean()
+)
+
+df["QQQ_vs_SMA50"] = (
+    df["QQQ_Close"]
+    / df["QQQ_SMA50"]
+    - 1
+)
+
+df["QQQ_vs_SMA200"] = (
+    df["QQQ_Close"]
+    / df["QQQ_SMA200"]
+    - 1
+)
+
+
+# ==========================================
+# 19. VIX FEATURES
+# ==========================================
+
+df["VIX_Change_1D"] = (
+    df["VIX_Close"].pct_change()
+)
+
+df["VIX_Change_5D"] = (
+    df["VIX_Close"].pct_change(5)
+)
+
+df["VIX_SMA20"] = (
+    df["VIX_Close"]
+    .rolling(20)
+    .mean()
+)
+
+df["VIX_vs_SMA20"] = (
+    df["VIX_Close"]
+    / df["VIX_SMA20"]
+    - 1
+)
+
+
+# ==========================================
+# 20. RELATIVE STRENGTH
+# ==========================================
+
+df["Relative_SPY_5D"] = (
+    df["Return_5D"]
+    - df["SPY_Return_5D"]
+)
+
+df["Relative_SPY_20D"] = (
+    df["Return_20D"]
+    - df["SPY_Return_20D"]
+)
+
+df["Relative_QQQ_5D"] = (
+    df["Return_5D"]
+    - df["QQQ_Return_5D"]
+)
+
+df["Relative_QQQ_20D"] = (
+    df["Return_20D"]
+    - df["QQQ_Return_20D"]
+)
+
+
+# ==========================================
+# 21. LAGGED FEATURES — VERSION 2.2
+# ==========================================
+#
+# These features describe what the market looked like on prior
+# trading days. They are useful for tree models because they allow
+# the model to distinguish the current setup from a single snapshot.
+# All lags use information available before the prediction date.
+
+df["Daily_Return_Lag1"] = df["Daily_Return"].shift(1)
+df["Daily_Return_Lag2"] = df["Daily_Return"].shift(2)
+df["Daily_Return_Lag3"] = df["Daily_Return"].shift(3)
+df["Daily_Return_Lag5"] = df["Daily_Return"].shift(5)
+
+df["Return_5D_Lag1"] = df["Return_5D"].shift(1)
+df["Return_20D_Lag1"] = df["Return_20D"].shift(1)
+
+df["RSI_14_Lag1"] = df["RSI_14"].shift(1)
+df["MACD_Histogram_Lag1"] = df["MACD_Histogram"].shift(1)
+df["ATR_Percent_Lag1"] = df["ATR_Percent"].shift(1)
+df["Bollinger_Position_Lag1"] = df["Bollinger_Position"].shift(1)
+
+df["SPY_Return_5D_Lag1"] = df["SPY_Return_5D"].shift(1)
+df["SPY_Return_20D_Lag1"] = df["SPY_Return_20D"].shift(1)
+df["QQQ_Return_5D_Lag1"] = df["QQQ_Return_5D"].shift(1)
+df["QQQ_Return_20D_Lag1"] = df["QQQ_Return_20D"].shift(1)
+
+df["VIX_Change_1D_Lag1"] = df["VIX_Change_1D"].shift(1)
+df["VIX_Change_5D_Lag1"] = df["VIX_Change_5D"].shift(1)
+df["VIX_vs_SMA20_Lag1"] = df["VIX_vs_SMA20"].shift(1)
+
+df["Relative_SPY_5D_Lag1"] = df["Relative_SPY_5D"].shift(1)
+df["Relative_QQQ_5D_Lag1"] = df["Relative_QQQ_5D"].shift(1)
+
+
+# ==========================================
+# 22. MARKET REGIME
+# ==========================================
+
+df["Bull_Regime"] = (
+    (
+        df["SPY_Close"]
+        > df["SPY_SMA200"]
+    )
+    &
+    (
+        df["SPY_Return_60D"]
+        > 0
+    )
+).astype(int)
+
+
+df["Bear_Regime"] = (
+    (
+        df["SPY_Close"]
+        < df["SPY_SMA200"]
+    )
+    &
+    (
+        df["SPY_Return_60D"]
+        < 0
+    )
+).astype(int)
+
+
+df["Sideways_Regime"] = (
+    1
+    - df["Bull_Regime"]
+    - df["Bear_Regime"]
+)
+
+
+# ==========================================
+# 23. VOLATILITY REGIME
+# ==========================================
+
+df["High_Volatility"] = (
+    df["VIX_Close"]
+    > df["VIX_SMA20"] * 1.20
+).astype(int)
+
+
+df["Low_Volatility"] = (
+    df["VIX_Close"]
+    < df["VIX_SMA20"] * 0.80
+).astype(int)
+
+
+# ==========================================
+# 24. STOCK TREND
+# ==========================================
+
+df["AAPL_Bull_Trend"] = (
+    (
+        df["Close"]
+        > df["SMA_200"]
+    )
+    &
+    (
+        df["Return_60D"]
+        > 0
+    )
+).astype(int)
+
+
+df["AAPL_Bear_Trend"] = (
+    (
+        df["Close"]
+        < df["SMA_200"]
+    )
+    &
+    (
+        df["Return_60D"]
+        < 0
+    )
+).astype(int)
+
+
+# ==========================================
+# 25. FEATURE LIST
+# ==========================================
+
+features = [
+
+    "Daily_Return",
+    "Return_3D",
+    "Return_5D",
+    "Return_10D",
+    "Return_20D",
+    "Return_60D",
+
+    "Close_vs_SMA5",
+    "Close_vs_SMA20",
+    "Close_vs_SMA50",
+    "Close_vs_SMA200",
+
+    "Volatility_5D",
+    "Volatility_20D",
+
+    "High_Low_Range",
+    "Open_Close_Change",
+
+    "Volume_Ratio_5",
+    "Volume_Ratio_20",
+
+    "RSI_14",
+
+    "MACD",
+    "MACD_Signal",
+    "MACD_Histogram",
+
+    "ATR_Percent",
+
+    "Bollinger_Position",
+
+    "SPY_Return_5D",
+    "SPY_Return_20D",
+    "SPY_Return_60D",
+    "SPY_vs_SMA50",
+    "SPY_vs_SMA200",
+
+    "QQQ_Return_5D",
+    "QQQ_Return_20D",
+    "QQQ_Return_60D",
+    "QQQ_vs_SMA50",
+    "QQQ_vs_SMA200",
+
+    "VIX_Close",
+    "VIX_Change_1D",
+    "VIX_Change_5D",
+    "VIX_vs_SMA20",
+
+    "Relative_SPY_5D",
+    "Relative_SPY_20D",
+    "Relative_QQQ_5D",
+    "Relative_QQQ_20D",
+
+    # Version 2.2 lagged features
+    "Daily_Return_Lag1",
+    "Daily_Return_Lag2",
+    "Daily_Return_Lag3",
+    "Daily_Return_Lag5",
+
+    "Return_5D_Lag1",
+    "Return_20D_Lag1",
+
+    "RSI_14_Lag1",
+    "MACD_Histogram_Lag1",
+    "ATR_Percent_Lag1",
+    "Bollinger_Position_Lag1",
+
+    "SPY_Return_5D_Lag1",
+    "SPY_Return_20D_Lag1",
+    "QQQ_Return_5D_Lag1",
+    "QQQ_Return_20D_Lag1",
+
+    "VIX_Change_1D_Lag1",
+    "VIX_Change_5D_Lag1",
+    "VIX_vs_SMA20_Lag1",
+
+    "Relative_SPY_5D_Lag1",
+    "Relative_QQQ_5D_Lag1",
+
+    "Bull_Regime",
+    "Bear_Regime",
+    "Sideways_Regime",
+
+    "High_Volatility",
+    "Low_Volatility",
+
+    "AAPL_Bull_Trend",
+    "AAPL_Bear_Trend"
+
+]
+
+
+# ==========================================
+# 26. REMOVE MISSING VALUES
+# ==========================================
+
+df = df.dropna()
+
+
+# ==========================================
+# 27. MODEL FACTORY
+# ==========================================
+
+def create_models():
+
+    return {
+
+        "Linear Regression":
+
+            Pipeline([
+                (
+                    "scaler",
+                    StandardScaler()
+                ),
+                (
+                    "model",
+                    LinearRegression()
+                )
+            ]),
+
+        "Random Forest":
+
+            RandomForestRegressor(
+                n_estimators=300,
+                min_samples_split=10,
+                random_state=42,
+                n_jobs=-1
+            ),
+
+        "Gradient Boosting":
+
+            GradientBoostingRegressor(
+                n_estimators=200,
+                learning_rate=0.05,
+                max_depth=3,
+                loss="huber",
+                random_state=42
+            )
+
+    }
+
+
+# ==========================================
+# 28. REGIME FUNCTION
+# ==========================================
+
+def get_regime(row):
+
+    if row["Bull_Regime"] == 1:
+        return "BULL"
+
+    if row["Bear_Regime"] == 1:
+        return "BEAR"
+
+    return "SIDEWAYS"
+
+
+
+# ==========================================
+# VERSION 2.2
+# LEAKAGE-SAFE WALK-FORWARD + LAGGED MARKET FEATURES
+# ==========================================
+
+# Version 2.2 keeps Version 2.1's strict time-series model selection,
+# adds lagged features, and purges the training window before every
+# out-of-sample period so no training target can overlap the test period.
+
+MIN_REGIME_TRAIN_SAMPLES = 250
+MIN_TEST_SAMPLES = 20
+MIN_VALIDATION_SAMPLES = 50
+INTERNAL_VALIDATION_FRACTION = 0.20
+PURGE_DAYS = PREDICTION_DAYS
+
+# ==========================================
+# 29. WALK-FORWARD PERIODS
+# ==========================================
+
+test_periods = [
+    ("2021-01-01", "2022-01-01"),
+    ("2022-01-01", "2023-01-01"),
+    ("2023-01-01", "2024-01-01"),
+    ("2024-01-01", "2025-01-01"),
+    ("2025-01-01", "2026-01-01")
+]
+
+
+# ==========================================
+# 30. HELPERS
+# ==========================================
+
+def get_regime(row):
+    if row["Bull_Regime"] == 1:
+        return "BULL"
+    if row["Bear_Regime"] == 1:
+        return "BEAR"
+    return "SIDEWAYS"
+
+
+def evaluate_predictions(y_true, predictions):
+    mae = mean_absolute_error(y_true, predictions)
+    rmse = np.sqrt(mean_squared_error(y_true, predictions))
+    r2 = r2_score(y_true, predictions)
+    direction = (
+        (y_true > 0) == (predictions > 0)
+    ).mean()
+
+    return {
+        "mae": mae,
+        "rmse": rmse,
+        "r2": r2,
+        "direction": direction
+    }
+
+
+def select_model_time_series(data, regime_name, verbose=False):
+    """
+    Select a model without looking at the future test period.
+
+    The final portion of the supplied historical data is used as an
+    internal validation window. The validation window is strictly later
+    than the training portion, so model selection respects time order.
+    """
+
+    regime_data = data[
+        data.apply(get_regime, axis=1) == regime_name
+    ].copy()
+
+    if len(regime_data) < MIN_REGIME_TRAIN_SAMPLES:
+        return None, {}, len(regime_data), "GLOBAL_FALLBACK"
+
+    validation_size = max(
+        MIN_VALIDATION_SAMPLES,
+        int(len(regime_data) * INTERNAL_VALIDATION_FRACTION)
+    )
+
+    if len(regime_data) - validation_size < MIN_REGIME_TRAIN_SAMPLES // 2:
+        return None, {}, len(regime_data), "GLOBAL_FALLBACK"
+
+    internal_train = regime_data.iloc[:-validation_size]
+    internal_validation = regime_data.iloc[-validation_size:]
+
+    X_train = internal_train[features]
+    y_train = internal_train["Future_Return"]
+    X_val = internal_validation[features]
+    y_val = internal_validation["Future_Return"]
+
+    scores = {}
+
+    for model_name, model in create_models().items():
+        model.fit(X_train, y_train)
+        predictions = model.predict(X_val)
+        scores[model_name] = evaluate_predictions(
+            y_val,
+            predictions
+        )
+
+    # Primary objective: MAE.
+    # Secondary objective: directional accuracy.
+    best_model_name = min(
+        scores,
+        key=lambda name: (
+            scores[name]["mae"],
+            -scores[name]["direction"]
+        )
+    )
+
+    if verbose:
+        print(
+            f"  Internal validation for {regime_name}: "
+            f"{len(internal_train)} train / "
+            f"{len(internal_validation)} validation"
+        )
+        for model_name, values in scores.items():
+            print(
+                f"    {model_name}: "
+                f"MAE={values['mae']:.2%}, "
+                f"Direction={values['direction']:.2%}"
+            )
+        print(
+            f"    Selected: {best_model_name}"
+        )
+
+    return (
+        best_model_name,
+        scores,
+        len(regime_data),
+        "REGIME_MODEL"
+    )
+
+
+def select_global_model_time_series(data, verbose=False):
+    """Select a global model using only an internal time-ordered split."""
+
+    if len(data) < MIN_REGIME_TRAIN_SAMPLES:
+        raise ValueError(
+            "Not enough historical data for model selection."
+        )
+
+    validation_size = max(
+        MIN_VALIDATION_SAMPLES,
+        int(len(data) * INTERNAL_VALIDATION_FRACTION)
+    )
+
+    internal_train = data.iloc[:-validation_size]
+    internal_validation = data.iloc[-validation_size:]
+
+    scores = {}
+
+    for model_name, model in create_models().items():
+        model.fit(
+            internal_train[features],
+            internal_train["Future_Return"]
+        )
+        predictions = model.predict(
+            internal_validation[features]
+        )
+        scores[model_name] = evaluate_predictions(
+            internal_validation["Future_Return"],
+            predictions
+        )
+
+    best_model_name = min(
+        scores,
+        key=lambda name: (
+            scores[name]["mae"],
+            -scores[name]["direction"]
+        )
+    )
+
+    if verbose:
+        print(
+            f"  Global internal validation: "
+            f"{len(internal_train)} train / "
+            f"{len(internal_validation)} validation"
+        )
+        for model_name, values in scores.items():
+            print(
+                f"    {model_name}: "
+                f"MAE={values['mae']:.2%}, "
+                f"Direction={values['direction']:.2%}"
+            )
+        print(
+            f"    Selected global model: {best_model_name}"
+        )
+
+    return best_model_name, scores
+
+
+def train_selected_model(train_data, regime_name):
+    """Train the selected regime model, falling back to global if needed."""
+
+    regime_train = train_data[
+        train_data.apply(get_regime, axis=1) == regime_name
+    ].copy()
+
+    regime_model_name, regime_scores, regime_count, selection_type = \
+        select_model_time_series(
+            train_data,
+            regime_name,
+            verbose=False
+        )
+
+    if regime_model_name is not None:
+        model = create_models()[regime_model_name]
+        model.fit(
+            regime_train[features],
+            regime_train["Future_Return"]
+        )
+        return {
+            "model": model,
+            "model_name": regime_model_name,
+            "scores": regime_scores,
+            "training_samples": regime_count,
+            "selection_type": selection_type
+        }
+
+    global_model_name, global_scores = select_global_model_time_series(
+        train_data,
+        verbose=False
+    )
+
+    model = create_models()[global_model_name]
+    model.fit(
+        train_data[features],
+        train_data["Future_Return"]
+    )
+
+    return {
+        "model": model,
+        "model_name": global_model_name,
+        "scores": global_scores,
+        "training_samples": len(train_data),
+        "selection_type": "GLOBAL_FALLBACK"
+    }
+
+
+# ==========================================
+# 31. STRICT REGIME-AWARE WALK-FORWARD
+# ==========================================
+
+print()
+print("Running strict regime-aware walk-forward validation...")
+print()
+
+all_oos_predictions = []
+regime_results = {
+    "BULL": {},
+    "SIDEWAYS": {},
+    "BEAR": {}
+}
+
+for test_start, test_end in test_periods:
+
+    # Purge the final PREDICTION_DAYS rows before the test period.
+    # Their Future_Return targets would otherwise extend into the test
+    # period, creating target leakage.
+    test_start_timestamp = pd.Timestamp(test_start)
+    purge_start = test_start_timestamp - pd.Timedelta(days=PURGE_DAYS + 5)
+
+    train = df[df.index < purge_start].copy()
+    test = df[
+        (df.index >= test_start_timestamp)
+        & (df.index < test_end)
+    ].copy()
+
+    print(f"Testing period {test_start[:4]}...")
+    print(
+        f"  Purged training window: "
+        f"{PURGE_DAYS} target days before test start"
+    )
+
+    if train.empty or test.empty:
+        print("  Skipped: insufficient data")
+        print()
+        continue
+
+    for regime in ["BULL", "SIDEWAYS", "BEAR"]:
+
+        train_regime = train[
+            train.apply(get_regime, axis=1) == regime
+        ]
+
+        test_regime = test[
+            test.apply(get_regime, axis=1) == regime
+        ]
+
+        if len(test_regime) < MIN_TEST_SAMPLES:
+            continue
+
+        selected = train_selected_model(
+            train,
+            regime
+        )
+
+        if selected["selection_type"] == "REGIME_MODEL":
+            prediction_data = test_regime
+        else:
+            prediction_data = test_regime
+
+        predictions = selected["model"].predict(
+            prediction_data[features]
+        )
+
+        metrics = evaluate_predictions(
+            prediction_data["Future_Return"],
+            predictions
+        )
+
+        print(
+            f"  {regime}: "
+            f"{selected['model_name']} "
+            f"[{selected['selection_type']}] "
+            f"(MAE={metrics['mae']:.2%}, "
+            f"Direction={metrics['direction']:.2%})"
+        )
+
+        regime_results[regime][test_start[:4]] = {
+            "model": selected["model_name"],
+            "mae": metrics["mae"],
+            "rmse": metrics["rmse"],
+            "r2": metrics["r2"],
+            "direction": metrics["direction"],
+            "selection_type": selected["selection_type"],
+            "training_samples": selected["training_samples"]
+        }
+
+        for i, date in enumerate(prediction_data.index):
+            all_oos_predictions.append({
+                "date": date,
+                "actual": prediction_data["Future_Return"].iloc[i],
+                "prediction": predictions[i],
+                "regime": regime,
+                "model": selected["model_name"],
+                "selection_type": selected["selection_type"]
+            })
+
+    print()
+
+# ==========================================
+# 32. OOS DATAFRAME
+# ==========================================
+
+oos = pd.DataFrame(all_oos_predictions)
+
+if oos.empty:
+    print("Not enough data for walk-forward validation.")
+    exit()
+
+# ==========================================
+# 33. OVERALL OOS PERFORMANCE
+# ==========================================
+
+oos_mae = mean_absolute_error(
+    oos["actual"],
+    oos["prediction"]
+)
+
+oos_rmse = np.sqrt(
+    mean_squared_error(
+        oos["actual"],
+        oos["prediction"]
+    )
+)
+
+oos_r2 = r2_score(
+    oos["actual"],
+    oos["prediction"]
+)
+
+oos_direction = (
+    (oos["actual"] > 0)
+    == (oos["prediction"] > 0)
+).mean()
+
+# ==========================================
+# 34. OOS SIGNAL LABELS
+# ==========================================
+
+oos["Actual_Signal"] = np.where(
+    oos["actual"] > UP_THRESHOLD,
+    "UP",
+    np.where(
+        oos["actual"] < DOWN_THRESHOLD,
+        "DOWN",
+        "HOLD"
+    )
+)
+
+oos["Predicted_Signal"] = np.where(
+    oos["prediction"] > UP_THRESHOLD,
+    "UP",
+    np.where(
+        oos["prediction"] < DOWN_THRESHOLD,
+        "DOWN",
+        "HOLD"
+    )
+)
+
+# ==========================================
+# 35. OOS SIGNAL ACCURACY
+# ==========================================
+
+signal_counts = {}
+signal_correct = {}
+probabilities = {}
+
+for signal_name in ["UP", "DOWN", "HOLD"]:
+    subset = oos[
+        oos["Predicted_Signal"] == signal_name
+    ]
+
+    signal_counts[signal_name] = len(subset)
+
+    if len(subset) > 0:
+        signal_correct[signal_name] = (
+            subset["Actual_Signal"] == signal_name
+        ).sum()
+        probabilities[signal_name] = (
+            signal_correct[signal_name]
+            / signal_counts[signal_name]
+        )
+    else:
+        signal_correct[signal_name] = 0
+        probabilities[signal_name] = 0.0
+
+signal_accuracy = (
+    oos["Actual_Signal"]
+    == oos["Predicted_Signal"]
+).mean()
+
+# ==========================================
+# 36. FINAL TRAIN / TEST SPLIT
+# ==========================================
+
+train_end_timestamp = pd.Timestamp(TRAIN_END)
+final_purge_start = train_end_timestamp - pd.Timedelta(days=PURGE_DAYS + 5)
+
+# Purge observations whose 5-day target can overlap the final test period.
+train = df[df.index < final_purge_start].copy()
+test = df[df.index >= train_end_timestamp].copy()
+
+if train.empty or test.empty:
+    print("Not enough data for final test.")
+    exit()
+
+# ==========================================
+# 37. CURRENT REGIME
+# ==========================================
+
+latest_row = df.iloc[-1]
+current_regime = get_regime(latest_row)
+
+# ==========================================
+# 38. FINAL MODEL SELECTION
+# ==========================================
+
+print()
+print("Selecting final model using historical data only...")
+
+final_selected = train_selected_model(
+    train,
+    current_regime
+)
+
+best_model = final_selected["model"]
+best_model_name = final_selected["model_name"]
+final_model_scores = final_selected["scores"]
+train_regime_count = final_selected["training_samples"]
+selection_type = final_selected["selection_type"]
+
+print(
+    f"Selected model: {best_model_name} "
+    f"({selection_type})"
+)
+
+# ==========================================
+# 39. FINAL TEST PERFORMANCE
+# ==========================================
+
+test_predictions = best_model.predict(
+    test[features]
+)
+
+final_mae = mean_absolute_error(
+    test["Future_Return"],
+    test_predictions
+)
+
+final_rmse = np.sqrt(
+    mean_squared_error(
+        test["Future_Return"],
+        test_predictions
+    )
+)
+
+final_r2 = r2_score(
+    test["Future_Return"],
+    test_predictions
+)
+
+final_direction = (
+    (test["Future_Return"] > 0)
+    == (test_predictions > 0)
+).mean()
+
+# ==========================================
+# 40. FINAL SIGNAL PERFORMANCE
+# ==========================================
+
+actual_test_signal = np.where(
+    test["Future_Return"] > UP_THRESHOLD,
+    "UP",
+    np.where(
+        test["Future_Return"] < DOWN_THRESHOLD,
+        "DOWN",
+        "HOLD"
+    )
+)
+
+predicted_test_signal = np.where(
+    test_predictions > UP_THRESHOLD,
+    "UP",
+    np.where(
+        test_predictions < DOWN_THRESHOLD,
+        "DOWN",
+        "HOLD"
+    )
+)
+
+final_signal_accuracy = (
+    actual_test_signal == predicted_test_signal
+).mean()
+
+# ==========================================
+# 41. BASELINES
+# ==========================================
+
+zero_predictions = np.zeros(len(test))
+
+zero_mae = mean_absolute_error(
+    test["Future_Return"],
+    zero_predictions
+)
+
+zero_rmse = np.sqrt(
+    mean_squared_error(
+        test["Future_Return"],
+        zero_predictions
+    )
+)
+
+zero_r2 = r2_score(
+    test["Future_Return"],
+    zero_predictions
+)
+
+historical_average = train["Future_Return"].mean()
+average_predictions = np.full(
+    len(test),
+    historical_average
+)
+
+average_mae = mean_absolute_error(
+    test["Future_Return"],
+    average_predictions
+)
+
+average_rmse = np.sqrt(
+    mean_squared_error(
+        test["Future_Return"],
+        average_predictions
+    )
+)
+
+average_r2 = r2_score(
+    test["Future_Return"],
+    average_predictions
+)
+
+# ==========================================
+# 42. NEXT PREDICTION
+# ==========================================
+
+latest_features = df[features].iloc[-1:]
+
+predicted_return = best_model.predict(
+    latest_features
+)[0]
+
+latest_price = df["Close"].iloc[-1]
+
+predicted_price = (
+    latest_price * (1 + predicted_return)
+)
+
+if predicted_return >= UP_THRESHOLD:
+    signal = "UP"
+elif predicted_return <= DOWN_THRESHOLD:
+    signal = "DOWN"
+else:
+    signal = "HOLD"
+
+# ==========================================
+# 43. HISTORICAL SIGNAL PROBABILITIES
+# ==========================================
+
+regime_oos = oos[
+    oos["regime"] == current_regime
+].copy()
+
+if len(regime_oos) < MIN_VALIDATION_SAMPLES:
+    probability_source = oos
+else:
+    probability_source = regime_oos
+
+regime_probabilities = {}
+
+for signal_name in ["UP", "HOLD", "DOWN"]:
+    subset = probability_source[
+        probability_source["Predicted_Signal"] == signal_name
+    ]
+
+    if len(subset) > 0:
+        regime_probabilities[signal_name] = (
+            subset["Actual_Signal"] == signal_name
+        ).mean()
+    else:
+        regime_probabilities[signal_name] = 0.0
+
+# ==========================================
+# 44. REALISTIC CONFIDENCE
+# ==========================================
+
+# Estimate prediction error using only OOS predictions that existed
+# before the current prediction. Prefer the current regime when enough
+# historical observations exist.
+confidence_errors = (
+    probability_source["actual"]
+    - probability_source["prediction"]
+)
+
+if len(confidence_errors) >= MIN_VALIDATION_SAMPLES:
+    error_std = confidence_errors.std()
+else:
+    error_std = (
+        oos["actual"] - oos["prediction"]
+    ).std()
+
+if error_std > 0:
+    prediction_strength = (
+        abs(predicted_return) / error_std
+    )
+else:
+    prediction_strength = 0.0
+
+prediction_strength_score = np.clip(
+    1 - np.exp(-prediction_strength),
+    0,
+    0.99
+)
+
+if signal == "HOLD":
+    signal_historical_accuracy = probabilities.get(
+        "HOLD", 0.0
+    )
+else:
+    signal_historical_accuracy = probabilities.get(
+        signal, 0.0
+    )
+
+# Confidence is deliberately conservative. It is not a probability
+# that the market will move in the predicted direction. It is a score
+# combining historical signal accuracy and prediction strength.
+confidence_score = (
+    0.60 * signal_historical_accuracy
+    + 0.40 * prediction_strength_score
+)
+
+confidence_score = np.clip(
+    confidence_score,
+    0,
+    0.99
+)
+
+if confidence_score >= 0.65:
+    confidence_level = "HIGH"
+elif confidence_score >= 0.50:
+    confidence_level = "MEDIUM"
+else:
+    confidence_level = "LOW"
+
+# ==========================================
+# 45. VOLATILITY REGIME
+# ==========================================
+
+if latest_row["High_Volatility"] == 1:
+    volatility_regime = "HIGH VOLATILITY"
+elif latest_row["Low_Volatility"] == 1:
+    volatility_regime = "LOW VOLATILITY"
+else:
+    volatility_regime = "NORMAL VOLATILITY"
+
+# ==========================================
+# 46. DISPLAY
+# ==========================================
+
+print()
+print("================================")
+print("       STOCK PREDICTOR 2.2")
+print("================================")
+print()
+print(f"Stock: {ticker}")
+print()
+print(
+    f"Latest trading day: "
+    f"{df.index[-1].date()}"
+)
+print(
+    f"Latest closing price: "
+    f"${latest_price:.2f}"
+)
+
+print()
+print("--------------------------------")
+print("CURRENT MARKET REGIME")
+print("--------------------------------")
+print(f"Market regime: {current_regime}")
+print(f"Volatility regime: {volatility_regime}")
+print(
+    f"SPY 20D return: "
+    f"{latest_row['SPY_Return_20D']:+.2%}"
+)
+print(
+    f"SPY vs 200D MA: "
+    f"{latest_row['SPY_vs_SMA200']:+.2%}"
+)
+print(f"VIX: {latest_row['VIX_Close']:.2f}")
+
+print()
+print("--------------------------------")
+print("PREDICTION TARGET")
+print("--------------------------------")
+print(f"Horizon: {PREDICTION_DAYS} trading days")
+print("Target: Future percentage return")
+print(f"UP threshold: +{UP_THRESHOLD:.2%}")
+print(f"DOWN threshold: {DOWN_THRESHOLD:.2%}")
+
+print()
+print("--------------------------------")
+print("VERSION 2.2 CHANGES")
+print("--------------------------------")
+print("Lagged market/technical features: ENABLED")
+print(f"Target-overlap purge: {PURGE_DAYS} trading days")
+print("Walk-forward model selection: STRICT")
+print()
+
+print("--------------------------------")
+print("STRICT MODEL SELECTION")
+print("--------------------------------")
+print(f"Current regime: {current_regime}")
+print(f"Training samples: {train_regime_count}")
+print(f"Selection method: {selection_type}")
+print(f"Selected model: {best_model_name}")
+print(
+    "Models selected using internal time-series validation; "
+    "final test remains untouched."
+)
+
+print()
+print("--------------------------------")
+print("INTERNAL VALIDATION")
+print("--------------------------------")
+for model_name, values in final_model_scores.items():
+    print(
+        f"{model_name}: "
+        f"MAE={values['mae']:.2%}, "
+        f"Direction={values['direction']:.2%}"
+    )
+
+print()
+print("--------------------------------")
+print("WALK-FORWARD PERFORMANCE")
+print("--------------------------------")
+print(f"Overall OOS MAE: {oos_mae:.2%}")
+print(f"Overall OOS RMSE: {oos_rmse:.2%}")
+print(f"Overall OOS R²: {oos_r2:.4f}")
+print(f"Overall OOS Direction: {oos_direction:.2%}")
+print(f"Overall OOS Signal accuracy: {signal_accuracy:.2%}")
+
+print()
+print("--------------------------------")
+print("REGIME MODEL HISTORY")
+print("--------------------------------")
+
+for regime in ["BULL", "SIDEWAYS", "BEAR"]:
+    print()
+    print(regime)
+
+    if not regime_results[regime]:
+        print("  No sufficient data")
+        continue
+
+    for year, values in regime_results[regime].items():
+        print(
+            f"  {year}: {values['model']} | "
+            f"MAE={values['mae']:.2%} | "
+            f"Direction={values['direction']:.2%} | "
+            f"Selection={values['selection_type']}"
+        )
+
+print()
+print("--------------------------------")
+print("BASELINE COMPARISON")
+print("--------------------------------")
+print()
+print("Zero Return Baseline")
+print(f"  MAE: {zero_mae:.2%}")
+print(f"  RMSE: {zero_rmse:.2%}")
+print(f"  R²: {zero_r2:.4f}")
+print()
+print("Historical Average Baseline")
+print(f"  Expected return: {historical_average:.2%}")
+print(f"  MAE: {average_mae:.2%}")
+print(f"  RMSE: {average_rmse:.2%}")
+print(f"  R²: {average_r2:.4f}")
+
+print()
+print("--------------------------------")
+print("FINAL TEST")
+print("--------------------------------")
+print(f"MAE: {final_mae:.2%}")
+print(f"RMSE: {final_rmse:.2%}")
+print(f"R²: {final_r2:.4f}")
+print(f"Directional accuracy: {final_direction:.2%}")
+print(f"Signal accuracy: {final_signal_accuracy:.2%}")
+
+print()
+print("--------------------------------")
+print("HISTORICAL SIGNAL ACCURACY")
+print("--------------------------------")
+print(f"UP: {regime_probabilities['UP']:.2%}")
+print(f"HOLD: {regime_probabilities['HOLD']:.2%}")
+print(f"DOWN: {regime_probabilities['DOWN']:.2%}")
+
+print()
+print("--------------------------------")
+print("NEXT 5 TRADING DAYS")
+print("--------------------------------")
+print(f"Signal: {signal}")
+print(f"Expected return: {predicted_return:+.2%}")
+print(f"Current price: ${latest_price:.2f}")
+print(f"Predicted price: ${predicted_price:.2f}")
+
+print()
+print("--------------------------------")
+print("CONFIDENCE")
+print("--------------------------------")
+print(
+    f"Historical {signal} accuracy: "
+    f"{signal_historical_accuracy:.2%}"
+)
+print(
+    f"Prediction strength: "
+    f"{prediction_strength_score:.2%}"
+)
+print(f"Confidence: {confidence_score:.2%}")
+print(f"Confidence level: {confidence_level}")
+
+print()
+print("================================")
